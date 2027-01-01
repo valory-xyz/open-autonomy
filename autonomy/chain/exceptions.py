@@ -51,6 +51,18 @@ def get_requests_connection_error() -> Type[BaseException]:
     return _RequestsConnectionError
 
 
+@lru_cache(maxsize=1)
+def get_transaction_not_found_error() -> Type[BaseException]:
+    """Return `web3.exceptions.TransactionNotFound`, resolved lazily as above.
+
+    :return: the ``web3.exceptions.TransactionNotFound`` class.
+    """
+    # pylint: disable=import-outside-toplevel
+    from web3.exceptions import TransactionNotFound
+
+    return TransactionNotFound
+
+
 class ChainInteractionError(Exception):
     """Base chain interaction failure."""
 
@@ -73,6 +85,15 @@ class TxVerifyError(ChainInteractionError):
 
 class ChainTimeoutError(ChainInteractionError):
     """Timeout error for interecting with chain."""
+
+
+class TxNotConfirmedError(ChainTimeoutError):
+    """The transaction may have been sent, but no receipt was found in time."""
+
+    def __init__(self, message: str, tx_hash: str) -> None:
+        """Initialize object."""
+        super().__init__(message)
+        self.tx_hash = tx_hash
 
 
 class ComponentMintFailed(ChainInteractionError):
