@@ -40,7 +40,11 @@ the ``requests.exceptions.ConnectionError`` class.
 def get_transaction_not_found_error() -> Type[BaseException]
 ```
 
-Return `web3.exceptions.TransactionNotFound`, resolved lazily as above.
+Return `web3.exceptions.TransactionNotFound`, lazily like `get_requests_connection_error`.
+
+**Raises**:
+
+- `ImportError`: if the Ethereum ledger plugin is not installed.
 
 **Returns**:
 

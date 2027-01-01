@@ -23,7 +23,7 @@ import json
 import math
 import time
 from datetime import datetime
-from typing import Any, Callable, Dict, Optional, TYPE_CHECKING, cast
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, cast
 
 from aea.crypto.base import Crypto, LedgerApi
 from aea.helpers.logging import setup_logger
@@ -67,9 +67,6 @@ ERRORS_TO_RETRY = ERRORS_TO_REPRICE | {
     "wrong transaction nonce",
     "nonce too low",
     "got empty transaction",
-    "alreadyknown",
-    "already_exists",
-    "already known",
     "oldnonce",
     "replacement transaction underpriced",
     "is contract deployed correctly and chain synced?",
@@ -83,10 +80,12 @@ ALREADY_KNOWN_ERRORS = ("alreadyknown", "alreadyexists", "alreadyimported")
 UNCLEAR_ANSWERS = (
     "timeout",
     "timed out",
-    "internal error",
-    "internal server error",
+    "deadline exceeded",
+    "internal",
+    "upstream",
     "bad gateway",
     "unavailable",
+    "no response",
 )
 
 
@@ -119,8 +118,10 @@ def is_refusal(error: Exception) -> bool:
     message = str(error)
     if should_retry(message):
         return True
-    # web3 raises its own RPC errors or a ValueError for an error reply, and a
-    # ValueError subclass for a body that it can't decode
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return 400 <= status < 500 and status != 408  # 408 is a timeout
+    # web3 also raises ValueError subclasses for a body it can't decode, which is no reply
     is_reply = hasattr(error, "rpc_response") or (
         isinstance(error, ValueError)
         and not isinstance(error, (OSError, json.JSONDecodeError, UnicodeDecodeError))
@@ -160,6 +161,8 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         self.timeout = timeout or DEFAULT_ON_CHAIN_INTERACT_TIMEOUT
         self.retries = retries or DEFAULT_ON_CHAIN_INTERACT_RETRIES
         self.sleep = sleep or DEFAULT_ON_CHAIN_INTERACT_SLEEP
+        self._attempts: List[Dict] = []
+        self._send_error: Optional[Exception] = None
 
         if gas_price_multiplier is not None:
             if gas_price_multiplier > 1.5:
@@ -234,23 +237,34 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         )
         self.tx_hash = cast(str, self.tx_signed["hash"])
 
+    def _keep_known_attempt(self) -> bool:
+        """Go back to an attempt that the node knows, or whose lookup fails."""
+        unread: Optional[Dict] = None
+        known: Optional[Dict] = None
+        for attempt in reversed(self._attempts):
+            try:
+                if self.ledger_api.api.eth.get_transaction(attempt["hash"]) is not None:
+                    known = attempt
+                    break
+            except get_transaction_not_found_error():
+                continue
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(f"Could not look up transaction {attempt['hash']}: {e}")
+                unread = unread or attempt
+
+        kept = known or unread
+        if kept is None:
+            return False
+        self.tx_signed = kept
+        self.tx_hash = cast(str, kept["hash"])
+        return True
+
     def _may_be_sent(self, error: Exception) -> bool:
-        """Check if the kept transaction may be out there although its send failed."""
+        """Check if a kept transaction may be out there although the send failed."""
         if already_known(str(error)) or not is_refusal(error):
             return True
-
-        # The ledger api may have tried more than one endpoint, so a refusal by
-        # the last one doesn't rule out that an earlier one took the transaction.
-        try:
-            return (
-                self.ledger_api.api.eth.get_transaction(cast(str, self.tx_hash))
-                is not None
-            )
-        except get_transaction_not_found_error():
-            return False
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"Could not look up transaction {self.tx_hash}: {e}")
-            return True
+        # An earlier endpoint or attempt may have got through although this one was refused
+        return self._keep_known_attempt()
 
     def _prepare_retry(self, error: Exception) -> None:
         """Get ready for another attempt, or raise if the error is final."""
@@ -258,6 +272,10 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         if not should_retry(message):
             raise ChainInteractionError(message) from error
 
+        if self._attempts:
+            logger.warning(
+                f"Transaction {self._attempts[-1]['hash']} was not accepted."
+            )
         if should_reprice(message):
             logger.warning(f"Low gas error: {error}; Repricing the transaction...")
         else:
@@ -269,9 +287,12 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         time.sleep(self.sleep)
 
     def transact(self, dry_run: bool = False) -> "TxSettler":
-        """Send the transaction. Returning means that it may be sent, raising that it isn't."""
-        if self.tx_hash is not None:  # An earlier call sent this one already
+        """Send the transaction. Unless dry_run, returning means it may be sent, raising that it isn't."""
+        if self.tx_hash is not None:  # Left over from an earlier call
             self.tx_dict = None
+        if not dry_run and self._attempts and self._keep_known_attempt():
+            self._attempts = []
+            return self
 
         retries = 0
         deadline = datetime.now().timestamp() + self.timeout
@@ -297,17 +318,22 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
             if self.on_signed is not None:
                 self.on_signed(cast(Dict, self.tx_signed))
 
+            self._attempts.append(cast(Dict, self.tx_signed))
+            self._send_error = None
             try:
                 self.ledger_api.send_signed_transaction(
-                    tx_signed=self.tx_signed,
+                    tx_signed=cast(Dict, self.tx_signed),
                     raise_on_try=True,
                 )
+                self._attempts = []
                 return self
             except Exception as e:  # pylint: disable=broad-except
                 if self._may_be_sent(e):
                     logger.warning(
                         f"Transaction {self.tx_hash} may be sent already: {e}"
                     )
+                    self._attempts = []
+                    self._send_error = e
                     return self
                 last_error = e
                 self._prepare_retry(e)
@@ -334,19 +360,45 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
                 logger.warning(f"Could not read the receipt of {tx_hash}: {e}")
 
             if datetime.now().timestamp() >= deadline:
-                raise TxNotConfirmedError(
-                    f"Transaction {tx_hash} is not confirmed after {self.timeout} seconds.",
-                    tx_hash=tx_hash,
-                ) from last_error
+                message = f"Transaction {tx_hash} is not confirmed after {self.timeout} seconds."
+                if self._send_error is not None:
+                    message = (
+                        f"{message} Its send had no clear answer: {self._send_error}"
+                    )
+                raise TxNotConfirmedError(message, tx_hash=tx_hash) from (
+                    last_error or self._send_error
+                )
             time.sleep(self.sleep)
 
-    def _is_synced(self, block_number: int) -> bool:
-        """Check if the node has reached a block. A failed read counts as not yet."""
-        try:
-            return self.ledger_api.api.eth.block_number >= block_number
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(f"Could not read the block number: {e}")
-            return False
+    def _wait_for_sync(self, block_number: int) -> None:
+        """Wait until the node has reached a block."""
+        deadline = datetime.now().timestamp() + self.timeout
+        retries = 0
+        while True:
+            last_error: Optional[Exception] = None
+            problem = f"RPC node not synced with block {block_number}"
+            try:
+                if self.ledger_api.api.eth.block_number >= block_number:
+                    return
+            except Exception as e:  # pylint: disable=broad-except
+                last_error = e
+                logger.warning(f"Could not read the block number: {e}")
+                problem = f"Could not read the block number to sync with {block_number}"
+
+            logger.warning(
+                f"RPC state not synced with block {block_number}. "
+                f"Retrying in {self.sleep} seconds..."
+            )
+            time.sleep(self.sleep)
+            retries += 1
+            if retries > self.retries:
+                raise ChainTimeoutError(
+                    f"{problem} after {self.retries} retries."
+                ) from last_error
+            if datetime.now().timestamp() >= deadline:
+                raise ChainTimeoutError(
+                    f"{problem} after {self.timeout} seconds."
+                ) from last_error
 
     def settle(self) -> "TxSettler":
         """Wait for the tx to be mined."""
@@ -354,28 +406,7 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
             raise TxSettleError("Cannot settle the transaction before it is sent.")
 
         self.tx_receipt = self._wait_for_receipt()
-        rpc_sync_check_deadline = datetime.now().timestamp() + self.timeout
-        retries = 0
-        while not self._is_synced(self.tx_receipt.blockNumber):
-            logger.warning(
-                f"RPC state not synced with block {self.tx_receipt.blockNumber}. "
-                f"Retrying in {self.sleep} seconds..."
-            )
-            time.sleep(self.sleep)
-            retries += 1
-
-            if retries > self.retries:
-                raise ChainTimeoutError(
-                    f"RPC node not synced with block {self.tx_receipt.blockNumber} "
-                    f"after {self.retries} retries."
-                )
-
-            if datetime.now().timestamp() >= rpc_sync_check_deadline:
-                raise ChainTimeoutError(
-                    f"RPC node not synced with block {self.tx_receipt.blockNumber} "
-                    f"after {self.timeout} seconds."
-                )
-
+        self._wait_for_sync(self.tx_receipt.blockNumber)
         return self
 
     def get_events(

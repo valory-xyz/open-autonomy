@@ -22,6 +22,13 @@
 from functools import lru_cache
 from typing import Type
 
+CHAIN_EXTRA_HINT = (
+    "Chain operations require the Ethereum ledger plugin, "
+    "run `pip install open-autonomy[chain]` to install the full "
+    "chain dependency set (or `pip install open-aea-ledger-ethereum` "
+    "for just the plugin)"
+)
+
 
 @lru_cache(maxsize=1)
 def get_requests_connection_error() -> Type[BaseException]:
@@ -42,23 +49,22 @@ def get_requests_connection_error() -> Type[BaseException]:
     try:
         from requests.exceptions import ConnectionError as _RequestsConnectionError
     except ImportError as e:  # pragma: nocover
-        raise ImportError(
-            "Chain operations require the Ethereum ledger plugin, "
-            "run `pip install open-autonomy[chain]` to install the full "
-            "chain dependency set (or `pip install open-aea-ledger-ethereum` "
-            "for just the plugin)"
-        ) from e
+        raise ImportError(CHAIN_EXTRA_HINT) from e
     return _RequestsConnectionError
 
 
 @lru_cache(maxsize=1)
 def get_transaction_not_found_error() -> Type[BaseException]:
-    """Return `web3.exceptions.TransactionNotFound`, resolved lazily as above.
+    """Return `web3.exceptions.TransactionNotFound`, lazily like `get_requests_connection_error`.
 
     :return: the ``web3.exceptions.TransactionNotFound`` class.
+    :raises ImportError: if the Ethereum ledger plugin is not installed.
     """
     # pylint: disable=import-outside-toplevel
-    from web3.exceptions import TransactionNotFound
+    try:
+        from web3.exceptions import TransactionNotFound
+    except ImportError as e:  # pragma: nocover
+        raise ImportError(CHAIN_EXTRA_HINT) from e
 
     return TransactionNotFound
 

@@ -81,7 +81,7 @@ Initialize object.
 def transact(dry_run: bool = False) -> "TxSettler"
 ```
 
-Send the transaction. Returning means that it may be sent, raising that it isn't.
+Send the transaction. Unless dry_run, returning means it may be sent, raising that it isn't.
 
 <a id="autonomy.chain.tx.TxSettler.settle"></a>
 

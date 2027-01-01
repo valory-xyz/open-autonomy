@@ -435,13 +435,28 @@ class _Node:
         return self.receipts[tx_hash]
 
 
+@pytest.fixture(name="clock")
+def _clock() -> Any:
+    """A clock that only moves while the settler sleeps."""
+    now = [0.0]
+
+    def _sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    with mock.patch("autonomy.chain.tx.time.sleep", _sleep), mock.patch(
+        "autonomy.chain.tx.datetime"
+    ) as _datetime:
+        _datetime.now.return_value.timestamp.side_effect = lambda: now[0]
+        yield now
+
+
 def _settler(node: _Node, **kwargs: Any) -> TxSettler:
     return TxSettler(
         ledger_api=node,  # type: ignore[arg-type]
         crypto=mock.Mock(sign_transaction=_sign),
         chain_type=ChainType.LOCAL,
         tx_builder=lambda: {"nonce": node.nonce, "value": 100},
-        **{"timeout": 0.2, "sleep": 0.01, **kwargs},
+        **{"timeout": 20.0, "sleep": 1.0, **kwargs},
     )
 
 
@@ -455,9 +470,22 @@ ALREADY_KNOWN = [
 NO_CLEAR_ANSWER = [
     RequestsConnectionError("Connection aborted."),
     ReadTimeout("Read timed out. (read timeout=10)"),
-    HTTPError("502 Server Error: Bad Gateway"),
+    HTTPError("Server Error", response=mock.Mock(status_code=502)),
+    HTTPError("Request Timeout", response=mock.Mock(status_code=408)),
     json.JSONDecodeError("Expecting value", "<html>", 0),
-    Web3RPCError("{'code': -32603, 'message': 'request timed out'}"),
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+] + [
+    Web3RPCError(message)
+    for message in (
+        "gateway timeout",
+        "request timed out",
+        "context deadline exceeded",
+        "Internal JSON-RPC error.",
+        "upstream request failed",
+        "Bad Gateway",
+        "service unavailable",
+        "no response",
+    )
 ]
 
 
@@ -466,6 +494,7 @@ NO_CLEAR_ANSWER = [
     [ValueError({"code": -32000, "message": known}) for known in ALREADY_KNOWN]
     + NO_CLEAR_ANSWER,
 )
+@pytest.mark.usefixtures("clock")
 def test_possibly_sent_transaction_is_settled_and_not_sent_again(
     answer: Exception,
 ) -> None:
@@ -480,19 +509,70 @@ def test_possibly_sent_transaction_is_settled_and_not_sent_again(
     assert settler.tx_receipt is node.receipts[node.sends[0]["hash"]]
 
 
-@pytest.mark.parametrize("answer", NO_CLEAR_ANSWER)
-def test_transaction_that_never_arrived_is_not_confirmed(answer: Exception) -> None:
-    """The error carries the hash, and nothing is sent again."""
+@pytest.mark.parametrize(
+    "answer", [Web3RPCError(known) for known in ALREADY_KNOWN] + NO_CLEAR_ANSWER
+)
+def test_transaction_that_never_arrived_is_not_confirmed(
+    answer: Exception, clock: List[float]
+) -> None:
+    """The error carries the hash and the send error, after the full timeout."""
     node = _Node([answer], takes=False)
     settler = _settler(node).transact()
+
+    with pytest.raises(TxNotConfirmedError, match="no clear answer") as exc_info:
+        settler.settle()
+
+    assert exc_info.value.tx_hash == settler.tx_hash == node.sends[0]["hash"]
+    assert exc_info.value.__cause__ is answer
+    assert len(node.sends) == 1
+    assert clock[0] == settler.timeout
+
+
+@pytest.mark.parametrize("status", [401, 403, 413, 429])
+@pytest.mark.usefixtures("clock")
+def test_http_refusal_is_raised(status: int) -> None:
+    """A gateway that turns the request away has not passed it on."""
+    node = _Node(
+        [HTTPError("Client Error", response=mock.Mock(status_code=status))],
+        takes=False,
+    )
+
+    with pytest.raises(ChainInteractionError, match="Client Error"):
+        _settler(node).transact()
+
+    assert len(node.sends) == 1
+
+
+@pytest.mark.usefixtures("clock")
+def test_receipt_appears_later() -> None:
+    """A pending transaction is waited for."""
+    node = _Node([])
+    settler = _settler(node).transact()
+    receipt = node.receipts[node.sends[0]["hash"]]
+    missing = TransactionNotFound("not found")
+    node.get_transaction_receipt = mock.Mock(  # type: ignore[method-assign]
+        side_effect=[missing, None, missing, receipt]
+    )
+
+    assert settler.settle().tx_receipt is receipt
+
+
+@pytest.mark.usefixtures("clock")
+def test_last_failed_read_is_the_cause() -> None:
+    """An unreadable receipt is told apart from a missing one."""
+    node = _Node([])
+    settler = _settler(node).transact()
+    error = ReadTimeout("Read timed out.")
+    node.get_transaction_receipt = mock.Mock(side_effect=error)  # type: ignore[method-assign]
 
     with pytest.raises(TxNotConfirmedError) as exc_info:
         settler.settle()
 
-    assert exc_info.value.tx_hash == settler.tx_hash == node.sends[0]["hash"]
-    assert len(node.sends) == 1
+    assert exc_info.value.__cause__ is error
+    assert exc_info.value.tx_hash == node.sends[0]["hash"]
 
 
+@pytest.mark.usefixtures("clock")
 def test_connection_error_before_the_send() -> None:
     """Nothing is signed or sent when the connection fails first."""
     node = _Node([])
@@ -509,6 +589,7 @@ def test_connection_error_before_the_send() -> None:
 @pytest.mark.parametrize(
     "refusal", ["nonce too low", "insufficient funds for gas * price + value"]
 )
+@pytest.mark.usefixtures("clock")
 def test_refusal_of_a_transaction_that_arrived(refusal: str) -> None:
     """A node refuses what another one took: the own hash is known, so it is sent."""
     node = _Node([Web3RPCError(refusal)])
@@ -519,6 +600,7 @@ def test_refusal_of_a_transaction_that_arrived(refusal: str) -> None:
     assert settler.tx_hash == node.sends[0]["hash"]
 
 
+@pytest.mark.usefixtures("clock")
 def test_nonce_used_by_another_transaction() -> None:
     """The own hash is unknown, so a second transaction with a new nonce is safe."""
     node = _Node([Web3RPCError("nonce too low")], takes=False)
@@ -534,6 +616,7 @@ def test_nonce_used_by_another_transaction() -> None:
     assert settler.tx_hash == second["hash"]
 
 
+@pytest.mark.usefixtures("clock")
 def test_nonce_error_without_a_lookup() -> None:
     """A failed lookup leaves it open, so nothing is sent again."""
     node = _Node(
@@ -549,6 +632,7 @@ def test_nonce_error_without_a_lookup() -> None:
         settler.settle()
 
 
+@pytest.mark.usefixtures("clock")
 def test_final_refusal_is_raised() -> None:
     """A clear refusal raises at once, and the hash stays on the settler."""
     node = _Node([Web3RPCError("insufficient funds")], takes=False)
@@ -561,6 +645,7 @@ def test_final_refusal_is_raised() -> None:
     assert settler.tx_hash == node.sends[0]["hash"]
 
 
+@pytest.mark.usefixtures("clock")
 def test_repricing_keeps_the_nonce() -> None:
     """A refused fee is raised for the same nonce, and each version is reported."""
     node = _Node([Web3RPCError("FeeTooLow")], takes=False)
@@ -574,6 +659,39 @@ def test_repricing_keeps_the_nonce() -> None:
     assert signed == [first, second]
 
 
+@pytest.mark.usefixtures("clock")
+def test_earlier_version_that_landed_is_kept() -> None:
+    """A repriced transaction is refused because its first version was mined meanwhile."""
+    node = _Node([Web3RPCError("FeeTooLow"), Web3RPCError("nonce too low")], False)
+
+    def _mine_first(_: Dict) -> None:
+        if len(node.sends) == 1:
+            node.receipts[node.sends[0]["hash"]] = mock.Mock(blockNumber=1)
+            node.nonce += 1
+
+    settler = _settler(node, on_signed=_mine_first).transact().settle()
+
+    assert [sent["nonce"] for sent in node.sends] == [7, 7]
+    assert settler.tx_signed == node.sends[0]
+    assert settler.tx_hash == node.sends[0]["hash"]
+
+
+@pytest.mark.usefixtures("clock")
+def test_repeated_call_after_a_refusal_finds_the_first() -> None:
+    """A refused transaction that landed after all is not sent a second time."""
+    node = _Node([Web3RPCError("insufficient funds")], takes=False)
+    settler = _settler(node)
+    with pytest.raises(ChainInteractionError):
+        settler.transact()
+    node.receipts[node.sends[0]["hash"]] = mock.Mock(blockNumber=1)
+
+    settler.transact().settle()
+
+    assert len(node.sends) == 1
+    assert settler.tx_hash == node.sends[0]["hash"]
+
+
+@pytest.mark.usefixtures("clock")
 def test_on_signed_error_prevents_the_send() -> None:
     """Nothing is sent when the signed transaction could not be handed over."""
     node = _Node([])
@@ -584,6 +702,7 @@ def test_on_signed_error_prevents_the_send() -> None:
     assert node.sends == []
 
 
+@pytest.mark.usefixtures("clock")
 def test_failed_reads_do_not_end_the_wait() -> None:
     """The receipt is returned although reads failed before."""
     node = _Node([])
@@ -595,6 +714,7 @@ def test_failed_reads_do_not_end_the_wait() -> None:
     assert settler.tx_receipt is node.receipts[node.sends[0]["hash"]]
 
 
+@pytest.mark.usefixtures("clock")
 def test_failed_block_number_read_does_not_end_the_wait() -> None:
     """The sync check goes on after a failed read."""
     eth = mock.Mock(get_transaction_receipt=lambda _: mock.Mock(blockNumber=1))
@@ -606,6 +726,24 @@ def test_failed_block_number_read_does_not_end_the_wait() -> None:
     assert settler.settle().tx_receipt is not None
 
 
+@pytest.mark.usefixtures("clock")
+def test_unreadable_block_number_is_the_cause() -> None:
+    """A node that can't be read is not reported as lagging."""
+    error = ReadTimeout("Read timed out.")
+    eth = mock.Mock(get_transaction_receipt=lambda _: mock.Mock(blockNumber=1))
+    type(eth).block_number = mock.PropertyMock(side_effect=error)
+    settler = _settler(_Node([]))
+    settler.ledger_api = mock.Mock(api=mock.Mock(eth=eth))
+    settler.tx_hash = "0x123"
+
+    with pytest.raises(ChainTimeoutError, match="Could not read") as exc_info:
+        settler.settle()
+
+    assert exc_info.value.__cause__ is error
+    assert settler.tx_receipt is not None
+
+
+@pytest.mark.usefixtures("clock")
 def test_second_transact_builds_a_new_transaction() -> None:
     """A settler that is used twice sends two different transactions."""
     node = _Node([])
