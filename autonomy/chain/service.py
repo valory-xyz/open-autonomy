@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ------------------------------------------------------------------------------
 #
-#   Copyright 2023-2026 Valory AG
+#   Copyright 2023-2027 Valory AG
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -48,6 +48,7 @@ from autonomy.chain.exceptions import (
     ServiceDeployFailed,
     ServiceRegistrationFailed,
     TerminateServiceFailed,
+    TxNotConfirmedError,
     UnbondServiceFailed,
 )
 from autonomy.chain.mint import transact
@@ -350,6 +351,8 @@ class ServiceManager:
                 expected_event_arg_name="serviceId",
                 expected_event_arg_value=service_id,
             )
+        except TxNotConfirmedError:  # It may still land, and the error has its hash
+            raise
         except ChainInteractionError as e:
             raise exception from e
 

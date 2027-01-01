@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ------------------------------------------------------------------------------
 #
-#   Copyright 2023-2026 Valory AG
+#   Copyright 2023-2027 Valory AG
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -19,9 +19,20 @@
 
 """Test service helpers."""
 
+from unittest import mock
+
+import pytest
 from aea_test_autonomy.fixture_helpers import registries_scope_class  # noqa: F401
 
-from autonomy.chain.service import get_reuse_multisig_payload
+from autonomy.chain.config import ChainType
+from autonomy.chain.constants import SERVICE_MANAGER_CONTRACT
+from autonomy.chain.exceptions import (
+    ChainInteractionError,
+    ServiceRegistrationFailed,
+    TxNotConfirmedError,
+    TxVerifyError,
+)
+from autonomy.chain.service import ServiceManager, get_reuse_multisig_payload
 
 from tests.test_autonomy.test_chain.base import (
     AGENT_ID,
@@ -31,6 +42,36 @@ from tests.test_autonomy.test_chain.base import (
     NUMBER_OF_SLOTS_PER_AGENT,
     THRESHOLD,
 )
+
+
+@pytest.mark.parametrize(
+    "error, raised",
+    [
+        (TxNotConfirmedError("not confirmed", tx_hash="0x123"), TxNotConfirmedError),
+        (TxVerifyError("no event"), ServiceRegistrationFailed),
+    ],
+)
+def test_unconfirmed_activation_is_told_apart(
+    error: ChainInteractionError, raised: type
+) -> None:
+    """A transaction that may still land is not reported as a failed activation."""
+    manager = ServiceManager(mock.Mock(), mock.Mock(), ChainType.LOCAL)
+
+    with mock.patch("autonomy.chain.service.ContractConfigs"), mock.patch(
+        "autonomy.chain.service.TxSettler"
+    ) as settler:
+        settler.return_value.transact.return_value.settle.side_effect = error
+        with pytest.raises(raised) as exc_info:
+            manager._transact(
+                method=mock.Mock(),
+                kwargs={},
+                build_tx_ctr_public_id=SERVICE_MANAGER_CONTRACT,
+                event="ActivateRegistration",
+                service_id=1,
+                exception=ServiceRegistrationFailed("Could not verify activation"),
+            )
+
+    assert error in (exc_info.value, exc_info.value.__cause__)
 
 
 class TestReuseMultisigPayload(BaseChainInteractionTest):
