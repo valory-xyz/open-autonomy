@@ -28,6 +28,7 @@ from autonomy.chain.config import ChainType
 from autonomy.chain.constants import SERVICE_MANAGER_CONTRACT
 from autonomy.chain.exceptions import (
     ChainInteractionError,
+    ChainTimeoutError,
     ServiceRegistrationFailed,
     TxNotConfirmedError,
     TxVerifyError,
@@ -48,13 +49,14 @@ from tests.test_autonomy.test_chain.base import (
     "error, raised",
     [
         (TxNotConfirmedError("not confirmed", tx_hash="0x123"), TxNotConfirmedError),
+        (ChainTimeoutError("not synced"), ChainTimeoutError),
         (TxVerifyError("no event"), ServiceRegistrationFailed),
     ],
 )
 def test_unconfirmed_activation_is_told_apart(
     error: ChainInteractionError, raised: type
 ) -> None:
-    """A transaction that may still land is not reported as a failed activation."""
+    """A transaction that may still land, or is mined, is not reported as a failed activation."""
     manager = ServiceManager(mock.Mock(), mock.Mock(), ChainType.LOCAL)
 
     with mock.patch("autonomy.chain.service.ContractConfigs"), mock.patch(

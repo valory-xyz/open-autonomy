@@ -24,7 +24,7 @@ import re
 import time
 from datetime import datetime
 from http import HTTPStatus
-from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, cast
+from typing import Any, Callable, Dict, Optional, TYPE_CHECKING, Tuple, cast
 
 from aea.crypto.base import Crypto, LedgerApi
 from aea.helpers.logging import setup_logger
@@ -74,12 +74,13 @@ ERRORS_TO_RETRY = ERRORS_TO_REPRICE | {
     "request beyond head block",
 }
 
-# The answers of a node that checked a transaction and turned it down
+# Compared without case, spaces and punctuation, which differ per node
 REFUSALS = ERRORS_TO_RETRY | {
     "insufficient funds",
     "insufficient balance",
     "insufficient maxfeepergas",
     "enough funds",
+    "exceeds account balance",
     "intrinsic gas",
     "gas limit",
     "exceeds the configured cap",
@@ -87,13 +88,21 @@ REFUSALS = ERRORS_TO_RETRY | {
     "less than block base fee",
     "higher than max fee per gas",
     "nonce too high",
+    "nonce gap",
+    "minimum gas price",
     "invalid sender",
+    "not an eoa",
+    "sender is contract",
     "invalid signature",
     "invalid chain id",
     "invalid transaction",
     "rejected by chain policy",
     "transaction type not supported",
+    "not supported tx type",
+    "only replay-protected",
     "oversized data",
+    "max tx size exceeded",
+    "int256 overflow",
     "initcode size exceeded",
     "execution reverted",
     "txpool is full",
@@ -101,7 +110,6 @@ REFUSALS = ERRORS_TO_RETRY | {
     "too many requests",
 }
 
-# Compared without case, spaces and punctuation, which differ per node
 ALREADY_KNOWN = re.compile(
     "alreadyknown|alreadyexists|alreadyimported|(?<!un)knowntransaction"
 )
@@ -125,21 +133,25 @@ def should_reprice(error: str) -> bool:
     return False
 
 
+def _normalize(error: str) -> str:
+    """Keep only the letters and digits of an error message, in lower case"""
+    return "".join(char for char in error.lower() if char.isalnum())
+
+
 def already_known(error: str) -> bool:
     """Check if the transaction is already sent"""
-    normalized = "".join(char for char in error.lower() if char.isalnum())
-    return ALREADY_KNOWN.search(normalized) is not None
+    return ALREADY_KNOWN.search(_normalize(error)) is not None
 
 
 def is_refusal(error: Exception) -> bool:
     """Check if the node answered a send with a clear no; any other error leaves it open"""
-    message = str(error).lower()
-    if should_retry(message):
+    if should_retry(str(error)):
         return True
     status = getattr(getattr(error, "response", None), "status_code", None)
     if isinstance(status, int):
         return 400 <= status < 500 and status != HTTPStatus.REQUEST_TIMEOUT
-    return any(_refusal in message for _refusal in REFUSALS)
+    message = _normalize(str(error))
+    return any(_normalize(_refusal) in message for _refusal in REFUSALS)
 
 
 class TxSettler:  # pylint: disable=too-many-instance-attributes
@@ -172,8 +184,10 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         self.timeout = timeout or DEFAULT_ON_CHAIN_INTERACT_TIMEOUT
         self.retries = retries or DEFAULT_ON_CHAIN_INTERACT_RETRIES
         self.sleep = sleep or DEFAULT_ON_CHAIN_INTERACT_SLEEP
-        # Sent, and not known to be settled or replaced
-        self._attempts: List[Dict] = []
+        # Every version sent since the last settled one: hash to (tx_dict, tx_signed)
+        self._sent: Dict[str, Tuple[Dict, Dict]] = {}
+        # The node took the last one, and nobody has waited for it yet
+        self._accepted = False
         # Hash of the last signed transaction while it is not sent, or refused
         self._unsent_hash: Optional[str] = None
         self._send_error: Optional[Exception] = None
@@ -252,25 +266,33 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         self.tx_hash = self._unsent_hash = cast(str, self.tx_signed["hash"])
         self.tx_receipt = None
 
-    def _keep_known_attempt(self) -> bool:
-        """Go back to an attempt that the node knows, or whose lookup fails."""
-        kept: Optional[Dict] = None
-        for attempt in reversed(self._attempts):
+    def _switch_to(self, tx_hash: str) -> None:
+        """Make a sent version the current transaction."""
+        if tx_hash in self._sent:
+            self.tx_dict, self.tx_signed = self._sent[tx_hash]
+        self.tx_hash = tx_hash
+        self._unsent_hash = None
+
+    def _keep_known_version(self) -> bool:
+        """Go back to a sent version that the node knows, or whose lookup fails."""
+        if self.tx_receipt is not None:  # Mined, which a node that lags may not know
+            return True
+        unread: Optional[str] = None
+        for tx_hash in reversed(self._sent):
             try:
-                if self.ledger_api.api.eth.get_transaction(attempt["hash"]) is not None:
-                    kept = attempt
-                    break
+                if self.ledger_api.api.eth.get_transaction(tx_hash) is not None:
+                    self._switch_to(tx_hash)
+                    return True
             except get_transaction_not_found_error():
                 continue
             except Exception as e:  # pylint: disable=broad-except
-                logger.warning(f"Could not look up transaction {attempt['hash']}: {e}")
-                kept = kept or attempt
+                logger.warning(f"Could not look up transaction {tx_hash}: {e}")
+                unread = unread or tx_hash
 
-        if kept is None:
+        if unread is None:
             return False
-        self.tx_signed = kept
-        self.tx_hash = cast(str, kept["hash"])
-        self._unsent_hash = None
+        if self.tx_hash == self._unsent_hash:  # Otherwise the current one is still open
+            self._switch_to(unread)
         return True
 
     def _prepare_retry(self, error: Exception) -> None:
@@ -279,10 +301,8 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         if not should_retry(message):
             raise ChainInteractionError(message) from error
 
-        if self._attempts:
-            logger.warning(
-                f"Transaction {self._attempts[-1]['hash']} was not accepted."
-            )
+        if self.tx_hash in self._sent:
+            logger.warning(f"Transaction {self.tx_hash} was not accepted.")
         if should_reprice(message):
             logger.warning(f"Low gas error: {error}; Repricing the transaction...")
         else:
@@ -296,17 +316,20 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
     def transact(self, dry_run: bool = False) -> "TxSettler":
         """Send the transaction; after an error, call again on this settler, which looks up the earlier attempts first."""
         send_again = False
-        if not dry_run and self._attempts:
-            if self._keep_known_attempt():
+        if not dry_run and self._accepted:
+            self._sent = {}
+            self._accepted = False
+        if not dry_run and self._sent:
+            if self._keep_known_version():
                 logger.warning(
                     f"Transaction {self.tx_hash} may be sent already; not sending again."
                 )
                 return self
             # It may still land unless it was refused, and the same one can't land twice
             send_again = self.tx_hash != self._unsent_hash
-        if (
-            self.tx_hash is not None and not send_again
-        ):  # Left over from an earlier call
+        if send_again:
+            self._switch_to(cast(str, self.tx_hash))  # A dry run replaces tx_dict
+        elif self.tx_hash is not None:  # Left over from an earlier call
             self.tx_dict = None
 
         retries = 0
@@ -336,8 +359,7 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
             if self.on_signed is not None:
                 self.on_signed(tx_signed)
 
-            if tx_signed not in self._attempts:
-                self._attempts.append(tx_signed)
+            self._sent[tx_signed["hash"]] = (cast(Dict, self.tx_dict), tx_signed)
             self._unsent_hash = None
             self._send_error = None
             try:
@@ -345,21 +367,20 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
                     tx_signed=tx_signed,
                     raise_on_try=True,
                 )
-                self._attempts = []
+                self._accepted = True
                 return self
             except Exception as e:  # pylint: disable=broad-except
                 self._send_error = last_error = e
-                # After a refusal, an earlier endpoint or attempt may still have got through
-                if (
-                    already_known(str(e))
-                    or not is_refusal(e)
-                    or self._keep_known_attempt()
-                ):
+                may_be_sent = already_known(str(e)) or not is_refusal(e)
+                if not may_be_sent:
+                    self._unsent_hash = self.tx_hash
+                    # An earlier endpoint or version may still have got through
+                    may_be_sent = self._keep_known_version()
+                if may_be_sent:
                     logger.warning(
                         f"Transaction {self.tx_hash} may be sent already: {e}"
                     )
                     return self
-                self._unsent_hash = self.tx_hash
                 self._prepare_retry(e)
 
         message = f"Failed to send transaction after {self.retries} retries"
@@ -388,24 +409,29 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         return f"{message} {answer}: {self._send_error}"
 
     def _wait_for_receipt(self) -> "TxReceipt":
-        """Poll for the receipt until the timeout."""
-        tx_hash = cast(str, self.tx_hash)
+        """Poll until the timeout for the receipt of any version that was sent."""
+        current = cast(str, self.tx_hash)
+        versions = [current]
+        if current in self._sent:
+            versions += [tx_hash for tx_hash in self._sent if tx_hash != current]
         deadline = datetime.now().timestamp() + self.timeout
         while True:
             last_error: Optional[Exception] = None
-            try:
-                receipt = self.ledger_api.api.eth.get_transaction_receipt(tx_hash)
-                if receipt is not None:
-                    return receipt
-            except get_transaction_not_found_error():
-                pass
-            except Exception as e:  # pylint: disable=broad-except
-                last_error = e
-                logger.warning(f"Could not read the receipt of {tx_hash}: {e}")
+            for tx_hash in versions:
+                try:
+                    receipt = self.ledger_api.api.eth.get_transaction_receipt(tx_hash)
+                    if receipt is not None:
+                        self._switch_to(tx_hash)
+                        return receipt
+                except get_transaction_not_found_error():
+                    pass
+                except Exception as e:  # pylint: disable=broad-except
+                    last_error = e
+                    logger.warning(f"Could not read the receipt of {tx_hash}: {e}")
 
             if datetime.now().timestamp() >= deadline:
                 raise TxNotConfirmedError(
-                    self._describe_wait(last_error), tx_hash=tx_hash
+                    self._describe_wait(last_error), tx_hash=current
                 ) from (last_error or self._send_error)
             time.sleep(self.sleep)
 
@@ -432,11 +458,13 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
             retries += 1
             if retries > self.retries:
                 raise ChainTimeoutError(
-                    f"{problem} after {self.retries} retries."
+                    f"{problem} after {self.retries} retries. "
+                    f"Transaction {self.tx_hash} is mined."
                 ) from last_error
             if datetime.now().timestamp() >= deadline:
                 raise ChainTimeoutError(
-                    f"{problem} after {self.timeout} seconds."
+                    f"{problem} after {self.timeout} seconds. "
+                    f"Transaction {self.tx_hash} is mined."
                 ) from last_error
 
     def settle(self) -> "TxSettler":
@@ -444,14 +472,10 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         if self.tx_hash is None or self.tx_hash == self._unsent_hash:
             raise TxSettleError("Cannot settle the transaction before it is sent.")
 
-        try:
-            self.tx_receipt = self._wait_for_receipt()
-        except TxNotConfirmedError:
-            if self.tx_signed is not None and self.tx_signed["hash"] == self.tx_hash:
-                self._attempts = self._attempts or [self.tx_signed]
-            raise
-        self._attempts = []
+        self._accepted = False
+        self.tx_receipt = self._wait_for_receipt()
         self._wait_for_sync(self.tx_receipt.blockNumber)
+        self._sent = {}
         return self
 
     def get_events(

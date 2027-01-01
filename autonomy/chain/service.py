@@ -43,12 +43,12 @@ from autonomy.chain.constants import (
 )
 from autonomy.chain.exceptions import (
     ChainInteractionError,
+    ChainTimeoutError,
     InstanceRegistrationFailed,
     RecoverServiceMultisigFailed,
     ServiceDeployFailed,
     ServiceRegistrationFailed,
     TerminateServiceFailed,
-    TxNotConfirmedError,
     UnbondServiceFailed,
 )
 from autonomy.chain.mint import transact
@@ -351,7 +351,9 @@ class ServiceManager:
                 expected_event_arg_name="serviceId",
                 expected_event_arg_value=service_id,
             )
-        except TxNotConfirmedError:  # It may still land, and the error has its hash
+        except (
+            ChainTimeoutError
+        ):  # It may still land or is mined, and the error says which
             raise
         except ChainInteractionError as e:
             raise exception from e

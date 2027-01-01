@@ -42,7 +42,7 @@ from autonomy.chain.exceptions import (
     TxVerifyError,
 )
 from autonomy.chain.tx import (
-    REFUSALS,
+    ERRORS_TO_RETRY,
     TxSettler,
     already_known,
     is_refusal,
@@ -78,7 +78,7 @@ def _eth(**kwargs: Any) -> mock.Mock:
 
 def test_errors_are_lower_case() -> None:
     """Test errors are lower case."""
-    for error in REFUSALS:
+    for error in ERRORS_TO_RETRY:
         assert error == error.lower()
 
 
@@ -524,6 +524,7 @@ def test_possibly_sent_transaction_is_settled_and_not_sent_again(
 @pytest.mark.parametrize(
     "answer, explanation",
     [(Web3RPCError(known), "already has it") for known in ALREADY_KNOWN]
+    + [(Web3RPCError("invalid transaction: already known"), "already has it")]
     + [(answer, "no clear answer") for answer in NO_CLEAR_ANSWER],
 )
 def test_transaction_that_never_arrived_is_not_confirmed(
@@ -557,10 +558,48 @@ def test_http_refusal_is_raised(status: int) -> None:
     assert len(node.sends) == 1
 
 
-@pytest.mark.parametrize("error", sorted(REFUSALS))
-def test_node_rejections_are_refusals(error: str) -> None:
-    """Node rejections count as a clear no, whatever their case."""
-    assert is_refusal(Web3RPCError(f"Error: {error.upper()}"))
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "insufficient funds for gas * price + value",
+        "InsufficientFunds, Balance is zero",
+        "insufficient MaxFeePerGas for sender balance",
+        "Upfront cost exceeds account balance",
+        "insufficient balance for transfer",
+        "Sender doesn't have enough funds to send tx.",
+        "intrinsic gas too low",
+        "exceeds block gas limit",
+        "GasLimitExceeded",
+        "tx fee (1.20 ether) exceeds the configured cap (1.00 ether)",
+        "transaction underpriced",
+        "max fee per gas less than block base fee",
+        "max priority fee per gas higher than max fee per gas",
+        "Gas price below configured minimum gas price",
+        "nonce too high",
+        "NonceGap, Future nonce",
+        "invalid sender",
+        "sender not an eoa",
+        "SenderIsContract",
+        "invalid signature",
+        "invalid chain id for signer",
+        "Invalid transaction",
+        "rejected by chain policy",
+        "transaction type not supported",
+        "NotSupportedTxType",
+        "only replay-protected (EIP-155) transactions allowed over RPC",
+        "oversized data",
+        "MaxTxSizeExceeded",
+        "Int256Overflow",
+        "max initcode size exceeded",
+        "execution reverted",
+        "txpool is full",
+        "rate limit exceeded",
+        "Too Many Requests",
+    ],
+)
+def test_node_rejections_are_refusals(answer: str) -> None:
+    """Node rejections count as a clear no, in each node's spelling."""
+    assert is_refusal(Web3RPCError(answer))
 
 
 def test_unknown_transaction_is_not_already_known() -> None:
@@ -871,6 +910,115 @@ def test_repeated_call_reprices_with_the_same_nonce() -> None:
     settler.transact().settle()
 
     assert [sent["nonce"] for sent in node.sends] == [7, 7, 7]
+
+
+@pytest.mark.usefixtures("clock")
+def test_repeated_call_after_a_dry_run_keeps_the_nonce() -> None:
+    """A dry run in between doesn't replace the transaction that is still open."""
+    node = _Node([RequestsConnectionError("aborted"), Web3RPCError("FeeTooLow")], False)
+    settler = _unconfirmed(node)
+    node.nonce = 8
+
+    settler.transact(dry_run=True)
+    settler.transact()
+
+    assert [sent["nonce"] for sent in node.sends] == [7, 7, 7]
+
+
+@pytest.mark.usefixtures("clock")
+def test_dry_run_keeps_an_accepted_transaction_open() -> None:
+    """A dry run before the wait doesn't make the settler forget what it sent."""
+    node = _Node([])
+    settler = _settler(node).transact()
+    node.receipts.clear()
+    settler.transact(dry_run=True)
+    with pytest.raises(TxNotConfirmedError):
+        settler.settle()
+
+    settler.transact()
+
+    first, second = node.sends
+    assert first == second
+
+
+@pytest.mark.usefixtures("clock")
+def test_repeated_call_after_an_interrupted_wait() -> None:
+    """An accepted transaction stays open until its receipt is found."""
+    node = _Node([])
+    settler = _settler(node).transact()
+    with mock.patch.object(
+        node, "get_transaction_receipt", side_effect=KeyboardInterrupt
+    ), pytest.raises(KeyboardInterrupt):
+        settler.settle()
+
+    settler.transact().settle()
+
+    assert len(node.sends) == 1
+
+
+@pytest.mark.usefixtures("clock")
+def test_repeated_call_after_a_sync_timeout() -> None:
+    """A mined transaction is not sent again, although the lagging node doesn't know it."""
+    node = _Node([])
+    node.block_number = 0
+    settler = _settler(node).transact()
+    with pytest.raises(ChainTimeoutError, match="0x.* is mined"):
+        settler.settle()
+    node.block_number = 1
+
+    with mock.patch.object(node, "get_transaction", _unknown_transaction):
+        settler.transact().settle()
+
+    assert len(node.sends) == 1
+
+
+@pytest.mark.parametrize("answer", ["FeeTooLow", "nonce too low"])
+@pytest.mark.usefixtures("clock")
+def test_earlier_version_that_is_mined_is_settled(answer: str) -> None:
+    """The wait watches every version, so it finds the one that was mined."""
+    node = _Node([Web3RPCError(answer)], takes=False)
+    settler = _settler(node).transact()
+    first, second = node.sends
+    node.receipts = {first["hash"]: mock.Mock(blockNumber=1)}
+
+    settler.settle()
+
+    assert settler.tx_hash == first["hash"] != second["hash"]
+    assert settler.tx_signed == first
+    assert settler.tx_receipt is node.receipts[first["hash"]]
+
+
+@pytest.mark.usefixtures("clock")
+def test_open_version_is_kept_when_the_lookup_of_a_refused_one_fails() -> None:
+    """The error names the version that had no clear answer."""
+    node = _Node([Web3RPCError("FeeTooLow"), RequestsConnectionError("aborted")], False)
+    settler = _unconfirmed(node)
+    lookup = node.get_transaction
+
+    def _lookup(tx_hash: str) -> Dict:
+        if tx_hash == node.sends[0]["hash"]:
+            raise ReadTimeout("Read timed out.")
+        return lookup(tx_hash)
+
+    node.get_transaction = _lookup  # type: ignore[method-assign]
+    settler.transact()
+
+    assert len(node.sends) == 2
+    assert settler.tx_hash == node.sends[1]["hash"]
+
+
+@pytest.mark.usefixtures("clock")
+def test_accepted_second_send_drops_the_first_answer() -> None:
+    """The error doesn't explain the wait with an answer that is out of date."""
+    node = _Node([RequestsConnectionError("aborted")], takes=False)
+    settler = _unconfirmed(node).transact()
+    node.receipts.clear()
+
+    with pytest.raises(TxNotConfirmedError) as exc_info:
+        settler.settle()
+
+    assert "no clear answer" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
 
 
 @pytest.mark.usefixtures("clock")
