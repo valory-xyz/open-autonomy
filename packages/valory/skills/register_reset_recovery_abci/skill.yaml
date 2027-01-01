@@ -26,8 +26,8 @@ connections: []
 contracts: []
 protocols: []
 skills:
-- valory/abstract_round_abci:0.1.0:bafybeidvedqepygcbmztrglxlxq2tpbfwnnwjpzenjhx6zrrxbu6nloxe4
-- valory/registration_abci:0.1.0:bafybeighv2nsflckd2yn5vbi7r2jquv3przolw6ghqkpklbgby3gtmgohm
+- valory/abstract_round_abci:0.1.0:bafybeibs2rx4ij6kxecdngjbrt2f656y32gxw4cgqkjsblgi2gjb6xip7a
+- valory/registration_abci:0.1.0:bafybeigtmo5mtjxisvljtbtnklraqjwvlgeoflrjg2q5thx77wk74hxtom
 behaviours:
   main:
     args: {}

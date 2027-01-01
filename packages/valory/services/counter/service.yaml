@@ -8,7 +8,7 @@ fingerprint:
   README.md: bafybeifwgwklfyuomqcy7sszeirneryxcbzhlkzbxxjc2pauyi7pqwwjom
 fingerprint_ignore_patterns: []
 number_of_agents: 1
-agent: valory/counter:0.1.0:bafybeih3hpbqpshfd4amhcwi275sbpwkxauxdvxnrlgevrz7gi5x63weeu
+agent: valory/counter:0.1.0:bafybeie5liq43omwp3tiohdooyso3zx2zv7ou7c3hvq6tnk2xjoul2ysaq
 deployment: {}
 ---
 public_id: valory/ledger:0.19.0

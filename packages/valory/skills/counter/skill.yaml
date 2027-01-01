@@ -14,12 +14,12 @@ fingerprint:
   tests/test_counter.py: bafybeihprhdifkp5f72vj5n2z4x7j7fqh2hgtqpkaajlx7ccmh6sbl6t3i
 fingerprint_ignore_patterns: []
 connections:
-- valory/abci:0.1.0:bafybeiafvaguchnkp2fmhf6gtayc3gpnxkglagghb4ukbqtouni5tveigi
+- valory/abci:0.1.0:bafybeic3eta3mx65tucoecyfwmopv5dkejnwzsour34xge3wc5m43tt424
 contracts: []
 protocols:
-- valory/abci:0.1.0:bafybeiak4pwac3pwjtd7weskxdhkrcopckr32vtazfbuteu6yqjkwarpte
+- valory/abci:0.1.0:bafybeidn7sfkvgq4onpgbbayycdwydmbptul2yonnwsbgatpjr3d7yp7rm
 skills:
-- valory/abstract_abci:0.1.0:bafybeie5et43th2nta76cd3kpm3fmurd7oyzk3qxim76octvt56m6r2poi
+- valory/abstract_abci:0.1.0:bafybeibkkmvpjycjv6ydgk3dbwheafug6k3zs3czu7d7wzdbrh453vhegu
 behaviours: {}
 handlers:
   abci:

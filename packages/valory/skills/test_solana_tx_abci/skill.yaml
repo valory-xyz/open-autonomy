@@ -23,10 +23,10 @@ contracts:
 protocols:
 - valory/contract_api:1.0.0:bafybeibld2xb5m7kyluiptkamp4nrt6oeomkohz7a3yppbv2oo7qw2e4la
 skills:
-- valory/abstract_round_abci:0.1.0:bafybeidvedqepygcbmztrglxlxq2tpbfwnnwjpzenjhx6zrrxbu6nloxe4
-- valory/registration_abci:0.1.0:bafybeighv2nsflckd2yn5vbi7r2jquv3przolw6ghqkpklbgby3gtmgohm
-- valory/reset_pause_abci:0.1.0:bafybeiabponbevtbzdwppwf2trf6fve7ru2qyrbfxzjo3y5gipo4ylpxiq
-- valory/squads_transaction_settlement_abci:0.1.0:bafybeiaxrukagqmfpsu76mht4mqsugavkxtrbllhy4na7nsz2pfy6alfrm
+- valory/abstract_round_abci:0.1.0:bafybeibs2rx4ij6kxecdngjbrt2f656y32gxw4cgqkjsblgi2gjb6xip7a
+- valory/registration_abci:0.1.0:bafybeigtmo5mtjxisvljtbtnklraqjwvlgeoflrjg2q5thx77wk74hxtom
+- valory/reset_pause_abci:0.1.0:bafybeifhregr6xmh2vt4ajrdeblp2sba4o6ogzjwdt3452pgbndgecfy44
+- valory/squads_transaction_settlement_abci:0.1.0:bafybeie52sii4fp36q5kglby4ykwlt7rnt5ymay3245yob7blu4fpxtuhe
 behaviours:
   main:
     args: {}
