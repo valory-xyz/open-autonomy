@@ -14,7 +14,7 @@ fingerprint:
 fingerprint_ignore_patterns: []
 connections: []
 protocols:
-- valory/ipfs:0.1.0:bafybeibz5xqhxdbuvba7nuw2w6ardjermtcoqercopnypdplnaekf3joam
+- valory/ipfs:0.1.0:bafybeib3f3b4kzqisozagiodbfqvescs7qjim6datvlrkkgsosmkbzgfiy
 class_name: IpfsConnection
 config:
   ipfs_domain: null

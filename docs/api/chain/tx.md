@@ -34,6 +34,16 @@ def already_known(error: str) -> bool
 
 Check if the transaction is already sent
 
+<a id="autonomy.chain.tx.is_refusal"></a>
+
+#### is`_`refusal
+
+```python
+def is_refusal(error: Exception) -> bool
+```
+
+Check if the node answered a send with a clear no; any other error leaves it open
+
 <a id="autonomy.chain.tx.TxSettler"></a>
 
 ## TxSettler Objects
@@ -57,7 +67,8 @@ def __init__(ledger_api: LedgerApi,
              retries: Optional[int] = None,
              sleep: Optional[float] = None,
              gas_price_multiplier: Optional[float] = None,
-             gas_estimate_multiplier: Optional[float] = None) -> None
+             gas_estimate_multiplier: Optional[float] = None,
+             on_signed: Optional[Callable[[Dict], None]] = None) -> None
 ```
 
 Initialize object.
@@ -70,7 +81,7 @@ Initialize object.
 def transact(dry_run: bool = False) -> "TxSettler"
 ```
 
-Make a transaction and return a receipt
+Send the transaction; after an error, call again on this settler, which looks up the earlier attempts first.
 
 <a id="autonomy.chain.tx.TxSettler.settle"></a>
 

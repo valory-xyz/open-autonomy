@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ------------------------------------------------------------------------------
 #
-#   Copyright 2023-2026 Valory AG
+#   Copyright 2023-2027 Valory AG
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -43,6 +43,7 @@ from autonomy.chain.constants import (
 )
 from autonomy.chain.exceptions import (
     ChainInteractionError,
+    ChainTimeoutError,
     InstanceRegistrationFailed,
     RecoverServiceMultisigFailed,
     ServiceDeployFailed,
@@ -350,6 +351,10 @@ class ServiceManager:
                 expected_event_arg_name="serviceId",
                 expected_event_arg_value=service_id,
             )
+        except (
+            ChainTimeoutError
+        ):  # It may still land or is mined, and the error says which
+            raise
         except ChainInteractionError as e:
             raise exception from e
 

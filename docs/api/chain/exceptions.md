@@ -31,6 +31,25 @@ the plugin raises here with a clear install hint, matching the
 
 the ``requests.exceptions.ConnectionError`` class.
 
+<a id="autonomy.chain.exceptions.get_transaction_not_found_error"></a>
+
+#### get`_`transaction`_`not`_`found`_`error
+
+```python
+@lru_cache(maxsize=1)
+def get_transaction_not_found_error() -> Type[BaseException]
+```
+
+Return `web3.exceptions.TransactionNotFound`, lazily like `get_requests_connection_error`.
+
+**Raises**:
+
+- `ImportError`: if the Ethereum ledger plugin is not installed.
+
+**Returns**:
+
+the ``web3.exceptions.TransactionNotFound`` class.
+
 <a id="autonomy.chain.exceptions.ChainInteractionError"></a>
 
 ## ChainInteractionError Objects
@@ -90,6 +109,26 @@ class ChainTimeoutError(ChainInteractionError)
 ```
 
 Timeout error for interecting with chain.
+
+<a id="autonomy.chain.exceptions.TxNotConfirmedError"></a>
+
+## TxNotConfirmedError Objects
+
+```python
+class TxNotConfirmedError(ChainTimeoutError)
+```
+
+The transaction may have been sent, but no receipt was found in time.
+
+<a id="autonomy.chain.exceptions.TxNotConfirmedError.__init__"></a>
+
+#### `__`init`__`
+
+```python
+def __init__(message: str, tx_hash: str) -> None
+```
+
+Initialize object.
 
 <a id="autonomy.chain.exceptions.ComponentMintFailed"></a>
 

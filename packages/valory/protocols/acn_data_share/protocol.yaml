@@ -8,12 +8,12 @@ license: Apache-2.0
 aea_version: '>=2.0.0, <3.0.0'
 fingerprint:
   README.md: bafybeic6mapxpqdjuenn4xdmqqsvkv2axup3skrwbuuywakzpb7zvs46fq
-  __init__.py: bafybeifbur5mgovbuomcbzw3edyrcdjitsoh4bh5nt4hrrqhefxo3rmgwu
+  __init__.py: bafybeia4ltum2doy726sk2gwgutpn4kclll3losh5pooa6lorxtefgetsy
   acn_data_share.proto: bafybeiell3oa6eo2oogbgymu5cupeakbkpkmxkh7gossgy4jdip7lrr7tu
   acn_data_share_pb2.py: bafybeiek26puzolajxepvbo5ypajx6pzgzue4tahpnan4zrn7b2gnqowom
-  dialogues.py: bafybeifpky4uei4qxbiypsm7ntlawwmpecwvk7yaz7hwlw7edbdhlczxjy
-  message.py: bafybeibjvfpui443tm5m3mmpg4p6sssot45mny5cpm7mzqvtbpf3ysghju
-  serialization.py: bafybeihtwbofxds7quhu4qb6w2ptu3baaz2zrp72ntuv6x5xgptw23jomy
+  dialogues.py: bafybeib76fn5zd4yyo4vvjtafgro3nq7q5l6megibzfcowk6vjauzxmmaa
+  message.py: bafybeif67npp3qedsasqo56rb6bnqceovag7vsptfrhneabbybduuwm2uu
+  serialization.py: bafybeicnj4zyr7hueohhl24zdjcrcsxdhzqhjkobmvsfwpmnsiplkrugh4
   tests/test_acn_data_share_dialogues.py: bafybeie5kcwchjl5vozdlrnwhmim4kffa7fr5zsqjy3r27mjzuilaog5su
   tests/test_acn_data_share_messages.py: bafybeifap2cnraojc4ohd46rrjgusi6iisjm5tum2bs4sfgdocx5zjsqea
 fingerprint_ignore_patterns: []

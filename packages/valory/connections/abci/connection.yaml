@@ -56,7 +56,7 @@ fingerprint_ignore_patterns: []
 build_entrypoint: check_dependencies.py
 connections: []
 protocols:
-- valory/abci:0.1.0:bafybeiak4pwac3pwjtd7weskxdhkrcopckr32vtazfbuteu6yqjkwarpte
+- valory/abci:0.1.0:bafybeidn7sfkvgq4onpgbbayycdwydmbptul2yonnwsbgatpjr3d7yp7rm
 class_name: ABCIServerConnection
 config:
   host: 127.0.0.1

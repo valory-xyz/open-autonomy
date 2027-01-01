@@ -9,11 +9,11 @@ license: Apache-2.0
 aea_version: '>=2.0.0, <3.0.0'
 fingerprint:
   README.md: bafybeibfdzt2rq6yjod6hs67agejcbdevpgqysprdzzlsxgkhiy2ou2jmu
-  __init__.py: bafybeibd6bnyou3sbpeptcmqfl46vdwehc7opupu652dv2fsyiugo3xt4m
+  __init__.py: bafybeicxstzg4cv5fzegzmucerjxxnfy3vkocjj7qgxftf2neic3yido2y
   custom_types.py: bafybeidbqm4h4fv24o3w6ueu4o3lyn5yaleyukahq7suvk6m2b6ydw4w3a
-  dialogues.py: bafybeihewqdxvofu447wuxj3ufzlzd6agwnvoksyb33i4qlgckge2jq6ze
-  message.py: bafybeigta2xpkpebeunbxxxx7plsycej5pwwftlyufw5ccwosjxtolrxiu
-  serialization.py: bafybeicf2deal3av6g57z4zk5gjss3jg2eluqbb5lvru2djrbgtn67gare
+  dialogues.py: bafybeicnjclhd56vjtxvr3iffe3cugs3c6n7vfe2y3cfk7hzg76342syki
+  message.py: bafybeidk6f5rha7pypiqj3w5rpp4mycc6kxmxtqctv625vz3s6slwbtpry
+  serialization.py: bafybeicxgnxafoccsm4ny5verfthqkqn22g7d5cdmf76b4ovbn6qgnoxyy
   tendermint.proto: bafybeiaqoltnijwje7iog7s3r4nbtly6rbfp6zwb2btnrw7xuenoxtobui
   tendermint_pb2.py: bafybeiadu6ti4dx6ztgq2mkvz4rng5f27kmiweibzd6x2el4oeqyaloxlm
   tests/__init__.py: bafybeiguds53xs5tmygjd26a7xxilzdrgi2x262relfagdlvdzymacumie
