@@ -19,21 +19,25 @@
 
 """Test tx settlement tool."""
 
+import json
+from hashlib import sha256
 from logging import Logger
-from time import sleep
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List, Optional
 from unittest import mock
 
 import pytest
 from aea_ledger_ethereum import GAS_STATION
 from aea_test_autonomy.fixture_helpers import registries_scope_class  # noqa: F401
 from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import HTTPError, ReadTimeout
+from web3.exceptions import TransactionNotFound, Web3RPCError
 
 from autonomy.chain.config import ChainType
 from autonomy.chain.exceptions import (
     ChainInteractionError,
     ChainTimeoutError,
     RPCError,
+    TxNotConfirmedError,
     TxSettleError,
     TxVerifyError,
 )
@@ -48,6 +52,23 @@ def _raise_connection_error(*args: Any, **kwargs: Any) -> Any:
 
 def _raise_value_error(*args: Any, **kwargs: Any) -> Any:
     raise ValueError("Some value error")
+
+
+def _sign(transaction: Dict) -> Dict:
+    """Sign like the crypto does: the same transaction always has the same hash."""
+    digest = sha256(json.dumps(transaction, sort_keys=True).encode()).hexdigest()
+    return {**transaction, "hash": f"0x{digest}"}
+
+
+def _unknown_transaction(tx_hash: str) -> None:
+    raise TransactionNotFound(f"Transaction with hash: '{tx_hash}' not found.")
+
+
+def _eth(**kwargs: Any) -> mock.Mock:
+    """A node that knows no transaction."""
+    return mock.Mock(
+        eth=mock.Mock(**{"get_transaction": _unknown_transaction, **kwargs})
+    )
 
 
 def test_errors_are_lower_case() -> None:
@@ -101,7 +122,7 @@ def test_retriable_exception(logger: Logger) -> None:
             },
             update_with_gas_estimate=lambda tx: tx,
         ),
-        crypto=mock.Mock(),
+        crypto=mock.Mock(sign_transaction=_sign),
         chain_type=ChainType.LOCAL,
         tx_builder=_retriable_method(),
     )
@@ -160,12 +181,13 @@ def test_repricing(
 
     settler = TxSettler(
         ledger_api=mock.Mock(
+            api=_eth(),
             send_signed_transaction=_raise_fee_too_low,
             try_get_gas_pricing=_reprice,
             update_with_gas_estimate=lambda tx: tx,
         ),
         crypto=mock.Mock(
-            sign_transaction=lambda transaction: transaction,
+            sign_transaction=_sign,
         ),
         chain_type=ChainType.LOCAL,
         tx_builder=method,
@@ -174,42 +196,6 @@ def test_repricing(
     logger.warning.assert_called_with(  # type: ignore[attr-defined]
         "Low gas error: gas too low: gas 1, minimum needed 21644; Repricing the transaction..."
     )
-
-
-@mock.patch("autonomy.chain.tx.already_known")
-def test_already_known(mock_already_known: Callable[[], bool]) -> None:
-    """Test AlreadyKnown exception."""
-
-    class _method:
-        def __call__(self, *args: Any, **kwargs: Any) -> Any:
-            return {}
-
-    class _raise:
-        _should_raise = True
-
-        def __call__(self, *args: Any, **kwargs: Any) -> Any:
-            if self._should_raise:
-                self._should_raise = False
-                raise Exception("AlreadyKnown")
-            return {}
-
-    settler = TxSettler(
-        ledger_api=mock.Mock(
-            send_signed_transaction=_raise(),
-            try_get_gas_pricing=lambda **kwargs: {
-                "maxFeePerGas": 100,
-                "maxPriorityFeePerGas": 100,
-            },
-            update_with_gas_estimate=lambda tx: tx,
-        ),
-        crypto=mock.Mock(
-            sign_transaction=lambda transaction: transaction,
-        ),
-        chain_type=ChainType.LOCAL,
-        tx_builder=_method(),
-    )
-    settler.transact()
-    mock_already_known.assert_called_with("AlreadyKnown")  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(
@@ -237,6 +223,7 @@ def test_should_rebuild_with_oldnonce(capsys: Any, error: str) -> None:
     builder = _method()
     settler = TxSettler(
         ledger_api=mock.Mock(
+            api=_eth(),
             send_signed_transaction=_raise(),
             try_get_gas_pricing=lambda **kwargs: {
                 "maxFeePerGas": 100,
@@ -245,7 +232,7 @@ def test_should_rebuild_with_oldnonce(capsys: Any, error: str) -> None:
             update_with_gas_estimate=lambda tx: tx,
         ),
         crypto=mock.Mock(
-            sign_transaction=lambda transaction: transaction,
+            sign_transaction=_sign,
         ),
         chain_type=ChainType.LOCAL,
         tx_builder=builder,
@@ -259,17 +246,8 @@ def test_should_rebuild_with_oldnonce(capsys: Any, error: str) -> None:
 def test_timeout() -> None:
     """Test transact."""
 
-    def _waitable(*arg: Any, **kwargs: Any) -> None:
-        sleep(2)
-
     settler = TxSettler(
-        ledger_api=mock.Mock(
-            api=mock.Mock(
-                eth=mock.Mock(
-                    wait_for_transaction_receipt=_waitable,
-                )
-            )
-        ),
+        ledger_api=mock.Mock(),
         crypto=mock.Mock(),
         chain_type=ChainType.LOCAL,
         tx_builder=lambda: None,  # type: ignore[arg-type, return-value]
@@ -294,6 +272,7 @@ def test_timeout_preserves_last_error() -> None:
 
     settler = TxSettler(
         ledger_api=mock.Mock(
+            api=_eth(),
             send_signed_transaction=_raise,
             try_get_gas_pricing=lambda **kwargs: {
                 "maxFeePerGas": 100,
@@ -302,7 +281,7 @@ def test_timeout_preserves_last_error() -> None:
             update_with_gas_estimate=lambda tx: tx,
         ),
         crypto=mock.Mock(
-            sign_transaction=lambda transaction: transaction,
+            sign_transaction=_sign,
         ),
         chain_type=ChainType.LOCAL,
         tx_builder=lambda: {},
@@ -330,7 +309,7 @@ def test_settle_waits_until_rpc_syncs(logger: mock.Mock) -> None:
     class _LaggingEth:
         def __init__(self, block_sequence: list[int], receipt_block: int) -> None:
             self._blocks = block_sequence
-            self.wait_for_transaction_receipt = mock.Mock(
+            self.get_transaction_receipt = mock.Mock(
                 return_value=mock.Mock(blockNumber=receipt_block)
             )
 
@@ -356,11 +335,7 @@ def test_settle_waits_until_rpc_syncs(logger: mock.Mock) -> None:
     with mock.patch("autonomy.chain.tx.time.sleep") as mocked_sleep:
         settler.settle()
 
-    lagging_eth.wait_for_transaction_receipt.assert_called_once_with(
-        transaction_hash="0x123",
-        timeout=settler.timeout,
-        poll_latency=settler.sleep,
-    )
+    lagging_eth.get_transaction_receipt.assert_called_once_with("0x123")
     logger.warning.assert_called_once_with(
         f"RPC state not synced with block {receipt_block}. Retrying in {settler.sleep} seconds..."
     )
@@ -374,7 +349,7 @@ def test_settle_raises_when_rpc_never_syncs(logger: mock.Mock) -> None:
     class _StuckEth:
         def __init__(self, block_number: int, receipt_block: int) -> None:
             self._block_number = block_number
-            self.wait_for_transaction_receipt = mock.Mock(
+            self.get_transaction_receipt = mock.Mock(
                 return_value=mock.Mock(blockNumber=receipt_block)
             )
 
@@ -399,9 +374,247 @@ def test_settle_raises_when_rpc_never_syncs(logger: mock.Mock) -> None:
         with pytest.raises(ChainTimeoutError, match="RPC node not synced"):
             settler.settle()
 
-    stuck_eth.wait_for_transaction_receipt.assert_called_once()
+    assert settler.tx_receipt is stuck_eth.get_transaction_receipt.return_value
+    stuck_eth.get_transaction_receipt.assert_called_once()
     assert logger.warning.call_count == settler.retries + 1
     assert mocked_sleep.call_count == settler.retries + 1
+
+
+class _Node:
+    """A node that mines what it takes, and answers each send as told."""
+
+    def __init__(
+        self,
+        answers: List[Optional[Exception]],
+        takes: bool = True,
+        lookup_error: Optional[Exception] = None,
+    ) -> None:
+        self.answers = answers
+        self.takes = takes
+        self.lookup_error = lookup_error
+        self.nonce = 7
+        self.sends: List[Dict] = []
+        self.receipts: Dict[str, mock.Mock] = {}
+        self.read_errors: List[Exception] = []
+        self.block_number = 1
+        self.api = mock.Mock(eth=self)
+
+    def try_get_gas_pricing(self, **_: Any) -> Dict[str, int]:
+        """Get a fee that rises with every attempt."""
+        fee = 100 + len(self.sends)
+        return {"maxFeePerGas": fee, "maxPriorityFeePerGas": fee}
+
+    def update_with_gas_estimate(self, tx: Dict) -> Dict:
+        """Keep the transaction as it is."""
+        return tx
+
+    def send_signed_transaction(self, tx_signed: Dict, **_: Any) -> None:
+        """Take a transaction, and give the next answer."""
+        self.sends.append(tx_signed)
+        answer = self.answers.pop(0) if self.answers else None
+        if answer is None or self.takes:
+            self.receipts[tx_signed["hash"]] = mock.Mock(blockNumber=1)
+            self.nonce += 1
+        if answer is not None:
+            raise answer
+
+    def get_transaction(self, tx_hash: str) -> Dict:
+        """Look a transaction up."""
+        if self.lookup_error is not None:
+            raise self.lookup_error
+        if tx_hash not in self.receipts:
+            _unknown_transaction(tx_hash)
+        return {"hash": tx_hash}
+
+    def get_transaction_receipt(self, tx_hash: str) -> mock.Mock:
+        """Get a receipt."""
+        if self.read_errors:
+            raise self.read_errors.pop(0)
+        if tx_hash not in self.receipts:
+            _unknown_transaction(tx_hash)
+        return self.receipts[tx_hash]
+
+
+def _settler(node: _Node, **kwargs: Any) -> TxSettler:
+    return TxSettler(
+        ledger_api=node,  # type: ignore[arg-type]
+        crypto=mock.Mock(sign_transaction=_sign),
+        chain_type=ChainType.LOCAL,
+        tx_builder=lambda: {"nonce": node.nonce, "value": 100},
+        **{"timeout": 0.2, "sleep": 0.01, **kwargs},
+    )
+
+
+ALREADY_KNOWN = [
+    "already known",
+    "AlreadyKnown",
+    "already_exists",
+    "ALREADY_EXISTS: already known",
+    "Transaction with the same hash was already imported.",
+]
+NO_CLEAR_ANSWER = [
+    RequestsConnectionError("Connection aborted."),
+    ReadTimeout("Read timed out. (read timeout=10)"),
+    HTTPError("502 Server Error: Bad Gateway"),
+    json.JSONDecodeError("Expecting value", "<html>", 0),
+    Web3RPCError("{'code': -32603, 'message': 'request timed out'}"),
+]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [ValueError({"code": -32000, "message": known}) for known in ALREADY_KNOWN]
+    + NO_CLEAR_ANSWER,
+)
+def test_possibly_sent_transaction_is_settled_and_not_sent_again(
+    answer: Exception,
+) -> None:
+    """One transaction goes out, and its receipt is found by the kept hash."""
+    node = _Node([answer])
+
+    settler = _settler(node).transact().settle()
+
+    assert len(node.sends) == 1
+    assert settler.tx_signed == node.sends[0]
+    assert settler.tx_hash == node.sends[0]["hash"]
+    assert settler.tx_receipt is node.receipts[node.sends[0]["hash"]]
+
+
+@pytest.mark.parametrize("answer", NO_CLEAR_ANSWER)
+def test_transaction_that_never_arrived_is_not_confirmed(answer: Exception) -> None:
+    """The error carries the hash, and nothing is sent again."""
+    node = _Node([answer], takes=False)
+    settler = _settler(node).transact()
+
+    with pytest.raises(TxNotConfirmedError) as exc_info:
+        settler.settle()
+
+    assert exc_info.value.tx_hash == settler.tx_hash == node.sends[0]["hash"]
+    assert len(node.sends) == 1
+
+
+def test_connection_error_before_the_send() -> None:
+    """Nothing is signed or sent when the connection fails first."""
+    node = _Node([])
+    settler = _settler(node)
+    settler.tx_builder = _raise_connection_error
+
+    with pytest.raises(RPCError):
+        settler.transact()
+
+    assert node.sends == []
+    assert settler.tx_hash is None
+
+
+@pytest.mark.parametrize(
+    "refusal", ["nonce too low", "insufficient funds for gas * price + value"]
+)
+def test_refusal_of_a_transaction_that_arrived(refusal: str) -> None:
+    """A node refuses what another one took: the own hash is known, so it is sent."""
+    node = _Node([Web3RPCError(refusal)])
+
+    settler = _settler(node).transact().settle()
+
+    assert len(node.sends) == 1
+    assert settler.tx_hash == node.sends[0]["hash"]
+
+
+def test_nonce_used_by_another_transaction() -> None:
+    """The own hash is unknown, so a second transaction with a new nonce is safe."""
+    node = _Node([Web3RPCError("nonce too low")], takes=False)
+    settler = _settler(node)
+    node.get_transaction = mock.Mock(side_effect=node.get_transaction)  # type: ignore[method-assign]
+    settler.on_signed = lambda _: setattr(node, "nonce", 8)
+
+    settler.transact().settle()
+
+    first, second = node.sends
+    assert (first["nonce"], second["nonce"]) == (7, 8)
+    node.get_transaction.assert_called_once_with(first["hash"])
+    assert settler.tx_hash == second["hash"]
+
+
+def test_nonce_error_without_a_lookup() -> None:
+    """A failed lookup leaves it open, so nothing is sent again."""
+    node = _Node(
+        [Web3RPCError("nonce too low")],
+        takes=False,
+        lookup_error=ReadTimeout("Read timed out."),
+    )
+
+    settler = _settler(node).transact()
+
+    assert len(node.sends) == 1
+    with pytest.raises(TxNotConfirmedError):
+        settler.settle()
+
+
+def test_final_refusal_is_raised() -> None:
+    """A clear refusal raises at once, and the hash stays on the settler."""
+    node = _Node([Web3RPCError("insufficient funds")], takes=False)
+    settler = _settler(node)
+
+    with pytest.raises(ChainInteractionError, match="insufficient funds"):
+        settler.transact()
+
+    assert len(node.sends) == 1
+    assert settler.tx_hash == node.sends[0]["hash"]
+
+
+def test_repricing_keeps_the_nonce() -> None:
+    """A refused fee is raised for the same nonce, and each version is reported."""
+    node = _Node([Web3RPCError("FeeTooLow")], takes=False)
+    signed: List[Dict] = []
+
+    _settler(node, on_signed=signed.append).transact()
+
+    first, second = node.sends
+    assert first["nonce"] == second["nonce"]
+    assert first["maxFeePerGas"] < second["maxFeePerGas"]
+    assert signed == [first, second]
+
+
+def test_on_signed_error_prevents_the_send() -> None:
+    """Nothing is sent when the signed transaction could not be handed over."""
+    node = _Node([])
+
+    with pytest.raises(OSError, match="disk full"):
+        _settler(node, on_signed=mock.Mock(side_effect=OSError("disk full"))).transact()
+
+    assert node.sends == []
+
+
+def test_failed_reads_do_not_end_the_wait() -> None:
+    """The receipt is returned although reads failed before."""
+    node = _Node([])
+    settler = _settler(node).transact()
+    node.read_errors = [ReadTimeout("Read timed out."), Web3RPCError("internal error")]
+
+    settler.settle()
+
+    assert settler.tx_receipt is node.receipts[node.sends[0]["hash"]]
+
+
+def test_failed_block_number_read_does_not_end_the_wait() -> None:
+    """The sync check goes on after a failed read."""
+    eth = mock.Mock(get_transaction_receipt=lambda _: mock.Mock(blockNumber=1))
+    type(eth).block_number = mock.PropertyMock(side_effect=[ReadTimeout(), 1])
+    settler = _settler(_Node([]))
+    settler.ledger_api = mock.Mock(api=mock.Mock(eth=eth))
+    settler.tx_hash = "0x123"
+
+    assert settler.settle().tx_receipt is not None
+
+
+def test_second_transact_builds_a_new_transaction() -> None:
+    """A settler that is used twice sends two different transactions."""
+    node = _Node([])
+    settler = _settler(node)
+
+    settler.transact()
+    settler.transact()
+
+    assert [sent["nonce"] for sent in node.sends] == [7, 8]
 
 
 def test_programming_errors() -> None:
@@ -417,13 +630,13 @@ def test_programming_errors() -> None:
             api=mock.Mock(
                 eth=mock.Mock(
                     block_number=1,
-                    wait_for_transaction_receipt=mock.Mock(
+                    get_transaction_receipt=mock.Mock(
                         return_value=mock.Mock(blockNumber=1)
                     ),
                 ),
             ),
         ),
-        crypto=mock.Mock(),
+        crypto=mock.Mock(sign_transaction=_sign),
         chain_type=ChainType.LOCAL,
         tx_builder=lambda: {"from": "0x123", "to": "0x456", "value": 100},
     )
@@ -521,7 +734,8 @@ class TestTxSetterOnChain(BaseChainInteractionTest):
             settler.transact()
 
     def test_same_tx_sent_twice(self) -> None:
-        """Test same tx sent twice should raise error when a programmer forgets to bump the nonce."""
+        """Test a second tx should raise error when a programmer forgets to bump the nonce."""
+        values = iter((10**18, 10**18 + 1))
         constant_nonce = self.ledger_api.api.eth.get_transaction_count(
             self.crypto.address
         )
@@ -533,7 +747,7 @@ class TestTxSetterOnChain(BaseChainInteractionTest):
                 "nonce": constant_nonce,
                 "from": self.crypto.address,
                 "to": self.crypto.address,
-                "value": 10**18,
+                "value": next(values),
                 "gas": 21000,
                 "gasPrice": self.ledger_api.api.eth.gas_price,
             },
@@ -771,13 +985,13 @@ class TestGasMultipliers:
                 api=mock.Mock(
                     eth=mock.Mock(
                         block_number=1,
-                        wait_for_transaction_receipt=mock.Mock(
+                        get_transaction_receipt=mock.Mock(
                             return_value=mock.Mock(blockNumber=1)
                         ),
                     )
                 ),
             ),
-            crypto=mock.Mock(sign_transaction=lambda transaction: transaction),
+            crypto=mock.Mock(sign_transaction=_sign),
             chain_type=ChainType.LOCAL,
             tx_builder=lambda: {"from": "0x123"},
             gas_price_multiplier=1.5,
@@ -801,13 +1015,13 @@ class TestGasMultipliers:
                 api=mock.Mock(
                     eth=mock.Mock(
                         block_number=1,
-                        wait_for_transaction_receipt=mock.Mock(
+                        get_transaction_receipt=mock.Mock(
                             return_value=mock.Mock(blockNumber=1)
                         ),
                     )
                 ),
             ),
-            crypto=mock.Mock(sign_transaction=lambda transaction: transaction),
+            crypto=mock.Mock(sign_transaction=_sign),
             chain_type=ChainType.LOCAL,
             tx_builder=lambda: {"from": "0x123"},
             gas_price_multiplier=2.0,
@@ -846,16 +1060,9 @@ class TestGasMultipliers:
                 try_get_gas_pricing=mock_try_get_gas_pricing,
                 update_with_gas_estimate=mock_update_with_gas_estimate,
                 send_signed_transaction=mock_send_signed_transaction,
-                api=mock.Mock(
-                    eth=mock.Mock(
-                        block_number=1,
-                        wait_for_transaction_receipt=mock.Mock(
-                            return_value=mock.Mock(blockNumber=1)
-                        ),
-                    )
-                ),
+                api=_eth(),
             ),
-            crypto=mock.Mock(sign_transaction=lambda transaction: transaction),
+            crypto=mock.Mock(sign_transaction=_sign),
             chain_type=ChainType.LOCAL,
             tx_builder=lambda: {"from": "0x123"},
             gas_price_multiplier=1.5,
@@ -886,13 +1093,13 @@ class TestGasMultipliers:
                 api=mock.Mock(
                     eth=mock.Mock(
                         block_number=1,
-                        wait_for_transaction_receipt=mock.Mock(
+                        get_transaction_receipt=mock.Mock(
                             return_value=mock.Mock(blockNumber=1)
                         ),
                     )
                 ),
             ),
-            crypto=mock.Mock(sign_transaction=lambda transaction: transaction),
+            crypto=mock.Mock(sign_transaction=_sign),
             chain_type=ChainType.LOCAL,
             tx_builder=lambda: {"from": "0x123"},
             gas_estimate_multiplier=2.0,
@@ -919,13 +1126,13 @@ class TestGasMultipliers:
                 api=mock.Mock(
                     eth=mock.Mock(
                         block_number=1,
-                        wait_for_transaction_receipt=mock.Mock(
+                        get_transaction_receipt=mock.Mock(
                             return_value=mock.Mock(blockNumber=1)
                         ),
                     )
                 ),
             ),
-            crypto=mock.Mock(sign_transaction=lambda transaction: transaction),
+            crypto=mock.Mock(sign_transaction=_sign),
             chain_type=ChainType.LOCAL,
             tx_builder=lambda: {"from": "0x123"},
             gas_price_multiplier=2.0,
