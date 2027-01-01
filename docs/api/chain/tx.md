@@ -42,7 +42,7 @@ Check if the transaction is already sent
 def is_refusal(error: Exception) -> bool
 ```
 
-Check if the node answered a send with a clear no
+Check if the node answered a send with a clear no; any other error leaves it open
 
 <a id="autonomy.chain.tx.TxSettler"></a>
 
@@ -81,7 +81,7 @@ Initialize object.
 def transact(dry_run: bool = False) -> "TxSettler"
 ```
 
-Send the transaction. Unless dry_run, returning means it may be sent, raising that it isn't.
+Send the transaction; after an error, call again on this settler, which looks up the earlier attempts first.
 
 <a id="autonomy.chain.tx.TxSettler.settle"></a>
 

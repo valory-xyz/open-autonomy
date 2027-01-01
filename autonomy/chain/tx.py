@@ -19,10 +19,11 @@
 
 """Tx settlement helper."""
 
-import json
 import math
+import re
 import time
 from datetime import datetime
+from http import HTTPStatus
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, cast
 
 from aea.crypto.base import Crypto, LedgerApi
@@ -73,19 +74,36 @@ ERRORS_TO_RETRY = ERRORS_TO_REPRICE | {
     "request beyond head block",
 }
 
-# Compared without case, spaces and punctuation, which differ per node
-ALREADY_KNOWN_ERRORS = ("alreadyknown", "alreadyexists", "alreadyimported")
+# The answers of a node that checked a transaction and turned it down
+REFUSALS = ERRORS_TO_RETRY | {
+    "insufficient funds",
+    "insufficient balance",
+    "insufficient maxfeepergas",
+    "enough funds",
+    "intrinsic gas",
+    "gas limit",
+    "exceeds the configured cap",
+    "underpriced",
+    "less than block base fee",
+    "higher than max fee per gas",
+    "nonce too high",
+    "invalid sender",
+    "invalid signature",
+    "invalid chain id",
+    "invalid transaction",
+    "rejected by chain policy",
+    "transaction type not supported",
+    "oversized data",
+    "initcode size exceeded",
+    "execution reverted",
+    "txpool is full",
+    "rate limit",
+    "too many requests",
+}
 
-# Answers of a gateway or an overloaded node, which may have passed the transaction on
-UNCLEAR_ANSWERS = (
-    "timeout",
-    "timed out",
-    "deadline exceeded",
-    "internal",
-    "upstream",
-    "bad gateway",
-    "unavailable",
-    "no response",
+# Compared without case, spaces and punctuation, which differ per node
+ALREADY_KNOWN = re.compile(
+    "alreadyknown|alreadyexists|alreadyimported|(?<!un)knowntransaction"
 )
 
 
@@ -110,25 +128,18 @@ def should_reprice(error: str) -> bool:
 def already_known(error: str) -> bool:
     """Check if the transaction is already sent"""
     normalized = "".join(char for char in error.lower() if char.isalnum())
-    return any(_error in normalized for _error in ALREADY_KNOWN_ERRORS)
+    return ALREADY_KNOWN.search(normalized) is not None
 
 
 def is_refusal(error: Exception) -> bool:
-    """Check if the node answered a send with a clear no"""
-    message = str(error)
+    """Check if the node answered a send with a clear no; any other error leaves it open"""
+    message = str(error).lower()
     if should_retry(message):
         return True
     status = getattr(getattr(error, "response", None), "status_code", None)
     if isinstance(status, int):
-        return 400 <= status < 500 and status != 408  # 408 is a timeout
-    # web3 also raises ValueError subclasses for a body it can't decode, which is no reply
-    is_reply = hasattr(error, "rpc_response") or (
-        isinstance(error, ValueError)
-        and not isinstance(error, (OSError, json.JSONDecodeError, UnicodeDecodeError))
-    )
-    return is_reply and not any(
-        _answer in message.lower() for _answer in UNCLEAR_ANSWERS
-    )
+        return 400 <= status < 500 and status != HTTPStatus.REQUEST_TIMEOUT
+    return any(_refusal in message for _refusal in REFUSALS)
 
 
 class TxSettler:  # pylint: disable=too-many-instance-attributes
@@ -161,7 +172,10 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         self.timeout = timeout or DEFAULT_ON_CHAIN_INTERACT_TIMEOUT
         self.retries = retries or DEFAULT_ON_CHAIN_INTERACT_RETRIES
         self.sleep = sleep or DEFAULT_ON_CHAIN_INTERACT_SLEEP
+        # Sent, and not known to be settled or replaced
         self._attempts: List[Dict] = []
+        # Hash of the last signed transaction while it is not sent, or refused
+        self._unsent_hash: Optional[str] = None
         self._send_error: Optional[Exception] = None
 
         if gas_price_multiplier is not None:
@@ -235,36 +249,29 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         self.tx_signed = cast(
             Dict, self.crypto.sign_transaction(transaction=self.tx_dict)
         )
-        self.tx_hash = cast(str, self.tx_signed["hash"])
+        self.tx_hash = self._unsent_hash = cast(str, self.tx_signed["hash"])
+        self.tx_receipt = None
 
     def _keep_known_attempt(self) -> bool:
         """Go back to an attempt that the node knows, or whose lookup fails."""
-        unread: Optional[Dict] = None
-        known: Optional[Dict] = None
+        kept: Optional[Dict] = None
         for attempt in reversed(self._attempts):
             try:
                 if self.ledger_api.api.eth.get_transaction(attempt["hash"]) is not None:
-                    known = attempt
+                    kept = attempt
                     break
             except get_transaction_not_found_error():
                 continue
             except Exception as e:  # pylint: disable=broad-except
                 logger.warning(f"Could not look up transaction {attempt['hash']}: {e}")
-                unread = unread or attempt
+                kept = kept or attempt
 
-        kept = known or unread
         if kept is None:
             return False
         self.tx_signed = kept
         self.tx_hash = cast(str, kept["hash"])
+        self._unsent_hash = None
         return True
-
-    def _may_be_sent(self, error: Exception) -> bool:
-        """Check if a kept transaction may be out there although the send failed."""
-        if already_known(str(error)) or not is_refusal(error):
-            return True
-        # An earlier endpoint or attempt may have got through although this one was refused
-        return self._keep_known_attempt()
 
     def _prepare_retry(self, error: Exception) -> None:
         """Get ready for another attempt, or raise if the error is final."""
@@ -287,61 +294,98 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
         time.sleep(self.sleep)
 
     def transact(self, dry_run: bool = False) -> "TxSettler":
-        """Send the transaction. Unless dry_run, returning means it may be sent, raising that it isn't."""
-        if self.tx_hash is not None:  # Left over from an earlier call
+        """Send the transaction; after an error, call again on this settler, which looks up the earlier attempts first."""
+        send_again = False
+        if not dry_run and self._attempts:
+            if self._keep_known_attempt():
+                logger.warning(
+                    f"Transaction {self.tx_hash} may be sent already; not sending again."
+                )
+                return self
+            # It may still land unless it was refused, and the same one can't land twice
+            send_again = self.tx_hash != self._unsent_hash
+        if (
+            self.tx_hash is not None and not send_again
+        ):  # Left over from an earlier call
             self.tx_dict = None
-        if not dry_run and self._attempts and self._keep_known_attempt():
-            self._attempts = []
-            return self
 
         retries = 0
         deadline = datetime.now().timestamp() + self.timeout
         last_error: Optional[Exception] = None
         while retries < self.retries and deadline >= datetime.now().timestamp():
             retries += 1
-            try:
-                self.tx_dict = self.tx_dict or self.tx_builder()
-                if self.tx_dict is None:
-                    raise TxBuildError("Got empty transaction")
+            if not send_again:
+                try:
+                    self.tx_dict = self.tx_dict or self.tx_builder()
+                    if self.tx_dict is None:
+                        raise TxBuildError("Got empty transaction")
 
-                if dry_run:  # Return with only the transaction dict on dry-run
-                    return self
+                    if dry_run:  # Return with only the transaction dict on dry-run
+                        return self
 
-                self._sign()
-            except get_requests_connection_error() as e:
-                raise RPCError("Cannot connect to the given RPC") from e
-            except Exception as e:  # pylint: disable=broad-except
-                last_error = e
-                self._prepare_retry(e)
-                continue
+                    self._sign()
+                except get_requests_connection_error() as e:
+                    raise RPCError("Cannot connect to the given RPC") from e
+                except Exception as e:  # pylint: disable=broad-except
+                    last_error = e
+                    self._prepare_retry(e)
+                    continue
+            send_again = False
 
+            tx_signed = cast(Dict, self.tx_signed)
             if self.on_signed is not None:
-                self.on_signed(cast(Dict, self.tx_signed))
+                self.on_signed(tx_signed)
 
-            self._attempts.append(cast(Dict, self.tx_signed))
+            if tx_signed not in self._attempts:
+                self._attempts.append(tx_signed)
+            self._unsent_hash = None
             self._send_error = None
             try:
                 self.ledger_api.send_signed_transaction(
-                    tx_signed=cast(Dict, self.tx_signed),
+                    tx_signed=tx_signed,
                     raise_on_try=True,
                 )
                 self._attempts = []
                 return self
             except Exception as e:  # pylint: disable=broad-except
-                if self._may_be_sent(e):
+                self._send_error = last_error = e
+                # After a refusal, an earlier endpoint or attempt may still have got through
+                if (
+                    already_known(str(e))
+                    or not is_refusal(e)
+                    or self._keep_known_attempt()
+                ):
                     logger.warning(
                         f"Transaction {self.tx_hash} may be sent already: {e}"
                     )
-                    self._attempts = []
-                    self._send_error = e
                     return self
-                last_error = e
+                self._unsent_hash = self.tx_hash
                 self._prepare_retry(e)
 
         message = f"Failed to send transaction after {self.retries} retries"
         if last_error is not None:
             message = f"{message}: {last_error}"
         raise ChainTimeoutError(message) from last_error
+
+    def _describe_wait(self, read_error: Optional[Exception]) -> str:
+        """Say why the transaction isn't confirmed, and what its send was answered."""
+        message = (
+            f"Transaction {self.tx_hash} is not confirmed after {self.timeout} seconds."
+        )
+        if read_error is not None:
+            message = (
+                f"Could not read the receipt of transaction {self.tx_hash} "
+                f"after {self.timeout} seconds: {read_error}."
+            )
+        if self._send_error is None:
+            return message
+
+        answer = "Its send had no clear answer"
+        if already_known(str(self._send_error)):
+            answer = "The node answered that it already has it"
+        elif is_refusal(self._send_error):
+            answer = "A node refused it, but it may have been sent before"
+        return f"{message} {answer}: {self._send_error}"
 
     def _wait_for_receipt(self) -> "TxReceipt":
         """Poll for the receipt until the timeout."""
@@ -360,14 +404,9 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
                 logger.warning(f"Could not read the receipt of {tx_hash}: {e}")
 
             if datetime.now().timestamp() >= deadline:
-                message = f"Transaction {tx_hash} is not confirmed after {self.timeout} seconds."
-                if self._send_error is not None:
-                    message = (
-                        f"{message} Its send had no clear answer: {self._send_error}"
-                    )
-                raise TxNotConfirmedError(message, tx_hash=tx_hash) from (
-                    last_error or self._send_error
-                )
+                raise TxNotConfirmedError(
+                    self._describe_wait(last_error), tx_hash=tx_hash
+                ) from (last_error or self._send_error)
             time.sleep(self.sleep)
 
     def _wait_for_sync(self, block_number: int) -> None:
@@ -402,10 +441,16 @@ class TxSettler:  # pylint: disable=too-many-instance-attributes
 
     def settle(self) -> "TxSettler":
         """Wait for the tx to be mined."""
-        if self.tx_hash is None:
+        if self.tx_hash is None or self.tx_hash == self._unsent_hash:
             raise TxSettleError("Cannot settle the transaction before it is sent.")
 
-        self.tx_receipt = self._wait_for_receipt()
+        try:
+            self.tx_receipt = self._wait_for_receipt()
+        except TxNotConfirmedError:
+            if self.tx_signed is not None and self.tx_signed["hash"] == self.tx_hash:
+                self._attempts = self._attempts or [self.tx_signed]
+            raise
+        self._attempts = []
         self._wait_for_sync(self.tx_receipt.blockNumber)
         return self
 
